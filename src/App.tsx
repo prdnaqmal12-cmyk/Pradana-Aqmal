@@ -18,6 +18,7 @@ import {
 } from "./constants/parking";
 import {
   addSlotAction,
+  applyBatchLocally,
   batchSyncAiAction,
   deleteSlotAction,
   fetchParkingData,
@@ -27,10 +28,6 @@ import {
   setSavedApiUrl,
   updateSlotAction,
 } from "./services/parkingApi";
-import {
-  getSavedGeminiApiKey,
-  setSavedGeminiApiKey,
-} from "./services/parkingVision";
 import {
   NavTab,
   ParkingApiResponse,
@@ -63,9 +60,6 @@ const NAV_ITEMS: Array<{
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("beranda");
   const [apiUrl, setApiUrl] = useState<string>(() => getSavedApiUrl());
-  const [geminiApiKey, setGeminiApiKey] = useState<string>(() =>
-    getSavedGeminiApiKey()
-  );
 
   const [slots, setSlots] = useState<ParkingSlot[]>(() => createInitialDemoSlots());
   const [logs, setLogs] = useState<ParkingLog[]>(() => createInitialDemoLogs());
@@ -82,6 +76,7 @@ export default function App() {
   const [isSavingSlot, setIsSavingSlot] = useState<boolean>(false);
   const [isApiModalOpen, setIsApiModalOpen] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [activeScanCodes, setActiveScanCodes] = useState<string[] | null>(null);
 
   const isConnectedSheets = isValidAppsScriptUrl(apiUrl);
 
@@ -109,22 +104,50 @@ export default function App() {
     []
   );
 
-  const applyApiResponse = useCallback((data: ParkingApiResponse) => {
-    setSlots(data.slots);
-    setLogs(data.logs);
-    setSummary(data.ringkasan || calculateSummary(data.slots));
-    if (typeof data.tarif_per_jam === "number") {
-      setTarifPerJam(data.tarif_per_jam);
-    }
-    setUpdatedAt(data.updated_at || new Date().toISOString());
-  }, []);
+  const applyApiResponse = useCallback(
+    (data: ParkingApiResponse, overrideActiveCodes?: string[] | null) => {
+      const scopedCodes =
+        overrideActiveCodes !== undefined ? overrideActiveCodes : activeScanCodes;
+
+      if (Array.isArray(data.slots) && data.slots.length > 0) {
+        if (scopedCodes && scopedCodes.length > 0) {
+          const sheetByCode = new Map(data.slots.map((s) => [s.kode_slot, s]));
+          setSlots((prev) => {
+            const prevByCode = new Map(prev.map((s) => [s.kode_slot, s]));
+            const merged = scopedCodes
+              .map((code) => sheetByCode.get(code) || prevByCode.get(code))
+              .filter((s): s is ParkingSlot => Boolean(s));
+            const finalSlots = merged.length > 0 ? merged : data.slots;
+            setSummary(calculateSummary(finalSlots));
+            return finalSlots;
+          });
+        } else {
+          setSlots(data.slots);
+          setSummary(data.ringkasan || calculateSummary(data.slots));
+        }
+      }
+      if (Array.isArray(data.logs) && data.logs.length > 0) {
+        setLogs(data.logs);
+      }
+      if (typeof data.tarif_per_jam === "number") {
+        setTarifPerJam(data.tarif_per_jam);
+      }
+      setUpdatedAt(data.updated_at || new Date().toISOString());
+    },
+    [activeScanCodes]
+  );
 
   const loadData = useCallback(
-    async (targetUrl: string, showSpinner = false) => {
+    async (targetUrl: string, showSpinner = false, resetScanScope = false) => {
       if (showSpinner) setIsRefreshing(true);
       try {
         const res = await fetchParkingData(targetUrl);
-        applyApiResponse(res);
+        if (resetScanScope) {
+          setActiveScanCodes(null);
+          applyApiResponse(res, null);
+        } else {
+          applyApiResponse(res);
+        }
       } catch (err: unknown) {
         const msg =
           err instanceof Error
@@ -148,16 +171,6 @@ export default function App() {
     setApiUrl(normalized);
     await loadData(normalized, true);
     notify("success", "Terhubung ke Google Sheets dan data berhasil disinkronkan.");
-  };
-
-  const handleSaveGeminiApiKey = (newKey: string) => {
-    const saved = setSavedGeminiApiKey(newKey);
-    setGeminiApiKey(saved);
-    if (saved) {
-      notify("success", "API Key pribadi disimpan. Kini menggunakan API Key pribadi.");
-    } else {
-      notify("info", "API Key pribadi dihapus. Kembali ke API bawaan AI Studio.");
-    }
   };
 
   const handleSaveSlotStatus = async (
@@ -186,23 +199,83 @@ export default function App() {
     }
   };
 
-  const handleBatchSync = async (
-    updates: Array<{ kode_slot: string; status: SlotStatus; plat_nomor: string }>
-  ) => {
-    try {
-      const res = await batchSyncAiAction(apiUrl, updates);
-      applyApiResponse(res);
-      notify(
-        "success",
-        res.message || "Hasil deteksi AI berhasil disinkronkan."
+  const handleBatchSync = useCallback(
+    async (
+      updates: Array<{ kode_slot: string; status: SlotStatus; plat_nomor: string }>,
+      options?: { silent?: boolean; localOnly?: boolean; replaceSlots?: boolean }
+    ): Promise<{ ok: boolean; message: string }> => {
+      // 1. Perbarui state Beranda, Sidebar & Riwayat Log secara instan dengan jumlah slot hasil scan (N slot)
+      const previousSlots = slots;
+      const shouldReplace = Boolean(options?.replaceSlots && updates.length > 0);
+      const nextCodes = shouldReplace ? updates.map((u) => u.kode_slot) : activeScanCodes;
+
+      if (shouldReplace) {
+        setActiveScanCodes(nextCodes);
+      }
+
+      const localApplied = applyBatchLocally(
+        previousSlots,
+        logs,
+        updates,
+        tarifPerJam,
+        "Kamera AI",
+        { replaceSlots: shouldReplace }
       );
-    } catch (err: unknown) {
-      notify(
-        "error",
-        err instanceof Error ? err.message : "Gagal menyinkronkan hasil AI."
-      );
-    }
-  };
+      setSlots(localApplied.slots);
+      setSummary(calculateSummary(localApplied.slots));
+      setLogs(localApplied.logs);
+      setUpdatedAt(new Date().toISOString());
+
+      if (options?.localOnly) {
+        return {
+          ok: true,
+          message: "Beranda & sidebar kapasitas diperbarui.",
+        };
+      }
+
+      // 2. Kirim pembaruan status ke Google Apps Script (batch_sync_ai / update_slot)
+      try {
+        const res = await batchSyncAiAction(apiUrl, updates, previousSlots, {
+          replaceSlots: shouldReplace,
+        });
+
+        // Pertahankan jumlah N slot hasil foto (jangan biarkan sheet 16 baris menimpa jumlah slot terdeteksi)
+        if (shouldReplace) {
+          setSlots(localApplied.slots);
+          setSummary(calculateSummary(localApplied.slots));
+          if (Array.isArray(res.logs) && res.logs.length > 0) {
+            setLogs(res.logs);
+          }
+        } else {
+          if (Array.isArray(res.slots) && res.slots.length > 0) {
+            setSlots(res.slots);
+            setSummary(calculateSummary(res.slots));
+          }
+          if (Array.isArray(res.logs) && res.logs.length > 0) {
+            setLogs(res.logs);
+          }
+        }
+        setUpdatedAt(res.updated_at || new Date().toISOString());
+
+        const okMsg =
+          res.message || "Hasil deteksi AI berhasil disinkronkan ke Beranda & Google Sheets.";
+        if (!options?.silent) {
+          notify("success", okMsg);
+        }
+        return { ok: true, message: okMsg };
+      } catch (err: unknown) {
+        const errMsg =
+          err instanceof Error
+            ? err.message
+            : "Gagal menyinkronkan ke Google Sheets.";
+        if (!options?.silent) {
+          notify("error", errMsg);
+        }
+        return { ok: false, message: errMsg };
+      }
+    },
+    [activeScanCodes, apiUrl, logs, notify, slots, tarifPerJam]
+  );
 
   const handleSaveRoi = async (kode_slot: string, koordinat_roi: string) => {
     try {
@@ -224,7 +297,15 @@ export default function App() {
   }) => {
     try {
       const res = await addSlotAction(apiUrl, params);
-      applyApiResponse(res);
+      setActiveScanCodes((prev) =>
+        prev ? Array.from(new Set([...prev, params.kode_slot.trim().toUpperCase()])) : null
+      );
+      applyApiResponse(
+        res,
+        activeScanCodes
+          ? Array.from(new Set([...activeScanCodes, params.kode_slot.trim().toUpperCase()]))
+          : null
+      );
       notify("success", res.message || `Slot ${params.kode_slot} ditambahkan.`);
     } catch (err: unknown) {
       notify(
@@ -237,7 +318,11 @@ export default function App() {
   const handleDeleteSlot = async (kode_slot: string) => {
     try {
       const res = await deleteSlotAction(apiUrl, kode_slot);
-      applyApiResponse(res);
+      const nextCodes = activeScanCodes
+        ? activeScanCodes.filter((c) => c !== kode_slot)
+        : null;
+      setActiveScanCodes(nextCodes);
+      applyApiResponse(res, nextCodes);
       notify("success", res.message || `Slot ${kode_slot} dihapus.`);
     } catch (err: unknown) {
       notify(
@@ -266,7 +351,7 @@ export default function App() {
       <header className="sticky top-0 z-30 h-14 bg-[#0F172A] text-white border-b border-slate-800 px-3 sm:px-4 lg:px-6 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 shrink-0">
           <ParkirKuLogo className="w-7 h-7 sm:w-8 sm:h-8 shrink-0" />
-          <span className="font-display font-bold text-sm sm:text-lg tracking-tight whitespace-nowrap">
+          <span className="font-display font-bold text-base sm:text-lg tracking-tight whitespace-nowrap">
             ParkirKu AI
           </span>
         </div>
@@ -297,7 +382,7 @@ export default function App() {
 
           <button
             type="button"
-            onClick={() => loadData(apiUrl, true)}
+            onClick={() => loadData(apiUrl, true, true)}
             disabled={isRefreshing}
             className="min-h-[40px] min-w-[40px] px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 inline-flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer"
             aria-label="Refresh data parkir"
@@ -374,7 +459,7 @@ export default function App() {
 
           <div className="pt-4 border-t border-slate-100 text-xs text-slate-500">
             <p className="font-semibold text-slate-700">ParkirKu AI</p>
-            <p className="mt-0.5">Deteksi Slot Parkir Real-Time</p>
+            <p className="mt-0.5">Gemini 2.5 Flash • Fallback Lokal</p>
           </div>
         </aside>
 
@@ -427,7 +512,6 @@ export default function App() {
                   <CameraScannerView
                     slots={slots}
                     isConnectedSheets={isConnectedSheets}
-                    geminiApiKey={geminiApiKey}
                     onBatchSync={handleBatchSync}
                     onSaveRoi={handleSaveRoi}
                     onNotify={notify}
@@ -440,9 +524,7 @@ export default function App() {
                   <SettingsView
                     slots={slots}
                     apiUrl={apiUrl}
-                    geminiApiKey={geminiApiKey}
                     onSaveApiUrl={handleSaveApiUrl}
-                    onSaveGeminiApiKey={handleSaveGeminiApiKey}
                     onAddSlot={handleAddSlot}
                     onDeleteSlot={handleDeleteSlot}
                     onResetAllSlots={handleResetAllSlots}

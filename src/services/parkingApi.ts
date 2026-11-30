@@ -12,6 +12,7 @@ import {
   ParkingApiResponse,
   ParkingLog,
   ParkingSlot,
+  RoiBox,
   SlotStatus,
 } from "../types/parking";
 
@@ -105,7 +106,7 @@ function computeParkingFee(
   return { durasiMenit, biaya: hours * tarifPerJam };
 }
 
-function applySlotTransition(
+export function applySlotTransition(
   slot: ParkingSlot,
   newStatus: SlotStatus,
   platNomor: string,
@@ -180,6 +181,98 @@ function applySlotTransition(
       sumber_deteksi: sumberDeteksi,
     },
   };
+}
+
+export function applyBatchLocally(
+  currentSlots: ParkingSlot[],
+  currentLogs: ParkingLog[],
+  updates: Array<{ kode_slot: string; status: SlotStatus; plat_nomor: string }>,
+  tarifPerJam: number,
+  sumberDeteksi = "Kamera AI",
+  options?: { replaceSlots?: boolean }
+): {
+  slots: ParkingSlot[];
+  logs: ParkingLog[];
+  changedCount: number;
+} {
+  const existingByCode = new Map(currentSlots.map((s) => [s.kode_slot, s]));
+  const addedLogs: ParkingLog[] = [];
+  let changedCount = 0;
+
+  if (options?.replaceSlots && updates.length > 0) {
+    const unifiedZone = currentSlots[0]?.zona || "Zona A (Area Parkir)";
+    const total = updates.length;
+    const cols = Math.max(1, Math.ceil(total / 2));
+    const stepX = 92 / cols;
+    const slotW = Number((stepX * 0.86).toFixed(1));
+
+    const nextSlots: ParkingSlot[] = updates.map((incoming, idx) => {
+      const existing = existingByCode.get(incoming.kode_slot);
+      const isTopRow = idx < cols;
+      const colIdx = isTopRow ? idx : idx - cols;
+      const defaultRoi: RoiBox = {
+        x: Number((4 + colIdx * stepX + stepX * 0.07).toFixed(1)),
+        y: isTopRow ? 10 : 59,
+        w: slotW,
+        h: 31,
+      };
+
+      const baseSlot: ParkingSlot = existing
+        ? {
+            ...existing,
+            zona: unifiedZone,
+          }
+        : {
+            id_slot: `SL-${String(idx + 1).padStart(3, "0")}`,
+            kode_slot: incoming.kode_slot,
+            zona: unifiedZone,
+            jenis_kendaraan: "Mobil",
+            status: "Kosong",
+            plat_nomor: "",
+            waktu_masuk: "",
+            sumber_deteksi: sumberDeteksi,
+            koordinat_roi: JSON.stringify(defaultRoi),
+          };
+
+      if (incoming.status !== baseSlot.status) {
+        changedCount += 1;
+      }
+
+      const { updatedSlot, newLog } = applySlotTransition(
+        baseSlot,
+        incoming.status,
+        incoming.plat_nomor,
+        sumberDeteksi,
+        tarifPerJam
+      );
+      if (newLog) addedLogs.push(newLog);
+      return updatedSlot;
+    });
+
+    const nextLogs = [...addedLogs, ...currentLogs].slice(0, 100);
+    return { slots: nextSlots, logs: nextLogs, changedCount };
+  }
+
+  const updateMap = new Map(updates.map((u) => [u.kode_slot, u]));
+  const hasDirectMatch = currentSlots.some((s) => updateMap.has(s.kode_slot));
+
+  const nextSlots = currentSlots.map((slot, idx) => {
+    const incoming = hasDirectMatch ? updateMap.get(slot.kode_slot) : updates[idx];
+    if (!incoming) return slot;
+    if (incoming.status !== slot.status) changedCount += 1;
+    const { updatedSlot, newLog } = applySlotTransition(
+      slot,
+      incoming.status,
+      incoming.plat_nomor,
+      sumberDeteksi,
+      tarifPerJam
+    );
+    if (newLog) addedLogs.push(newLog);
+    return updatedSlot;
+  });
+
+  const nextLogs = [...addedLogs, ...currentLogs].slice(0, 100);
+  return { slots: nextSlots, logs: nextLogs, changedCount };
 }
 
 /**
@@ -326,59 +419,73 @@ export async function updateSlotAction(
 
 export async function batchSyncAiAction(
   apiUrl: string,
-  updates: Array<{ kode_slot: string; status: SlotStatus; plat_nomor: string }>
+  updates: Array<{ kode_slot: string; status: SlotStatus; plat_nomor: string }>,
+  currentSlots?: ParkingSlot[],
+  options?: { replaceSlots?: boolean }
 ): Promise<ParkingApiResponse> {
   if (isValidAppsScriptUrl(apiUrl || DEFAULT_API_URL)) {
-    return postAppsScript(apiUrl, {
-      action: "batch_sync_ai",
-      updates,
-    });
+    try {
+      const batchRes = await postAppsScript(apiUrl, {
+        action: "batch_sync_ai",
+        updates,
+        replace_slots: Boolean(options?.replaceSlots),
+      });
+      if (batchRes.slots.length > 0) {
+        return batchRes;
+      }
+      // Jika Apps Script mengembalikan success tanpa array slots, ambil data terbaru
+      return await fetchParkingData(apiUrl);
+    } catch (batchErr: unknown) {
+      // Fallback ke update_slot per slot yang berubah jika backend belum mendukung batch_sync_ai
+      const previousMap = new Map(
+        (currentSlots || []).map((s) => [s.kode_slot, s.status])
+      );
+      const changedUpdates = updates.filter(
+        (u) => !previousMap.has(u.kode_slot) || previousMap.get(u.kode_slot) !== u.status
+      );
+
+      if (changedUpdates.length === 0) {
+        return await fetchParkingData(apiUrl);
+      }
+
+      let lastResponse: ParkingApiResponse | null = null;
+      for (const item of changedUpdates) {
+        lastResponse = await postAppsScript(apiUrl, {
+          action: "update_slot",
+          kode_slot: item.kode_slot,
+          status: item.status,
+          plat_nomor: item.plat_nomor,
+          sumber_deteksi: "Kamera AI",
+        });
+      }
+
+      if (lastResponse && lastResponse.slots.length > 0) {
+        return lastResponse;
+      }
+
+      try {
+        return await fetchParkingData(apiUrl);
+      } catch {
+        throw batchErr;
+      }
+    }
   }
 
   const demo = loadDemoState();
-  const updateMap = new Map(updates.map((u) => [u.kode_slot, u]));
-  const addedLogs: ParkingLog[] = [];
-  let changedCount = 0;
-
-  const hasDirectMatch = demo.slots.some((s) => updateMap.has(s.kode_slot));
-
-  if (hasDirectMatch) {
-    demo.slots = demo.slots.map((slot) => {
-      const incoming = updateMap.get(slot.kode_slot);
-      if (!incoming) return slot;
-      if (incoming.status !== slot.status) changedCount += 1;
-      const { updatedSlot, newLog } = applySlotTransition(
-        slot,
-        incoming.status,
-        incoming.plat_nomor,
-        "Kamera AI",
-        demo.tarif_per_jam
-      );
-      if (newLog) addedLogs.push(newLog);
-      return updatedSlot;
-    });
-  } else {
-    demo.slots = demo.slots.map((slot, idx) => {
-      const incoming = updates[idx];
-      if (!incoming) return slot;
-      if (incoming.status !== slot.status) changedCount += 1;
-      const { updatedSlot, newLog } = applySlotTransition(
-        slot,
-        incoming.status,
-        incoming.plat_nomor,
-        "Kamera AI",
-        demo.tarif_per_jam
-      );
-      if (newLog) addedLogs.push(newLog);
-      return updatedSlot;
-    });
-  }
-
-  demo.logs = [...addedLogs, ...demo.logs].slice(0, 100);
+  const applied = applyBatchLocally(
+    demo.slots,
+    demo.logs,
+    updates,
+    demo.tarif_per_jam,
+    "Kamera AI",
+    { replaceSlots: options?.replaceSlots }
+  );
+  demo.slots = applied.slots;
+  demo.logs = applied.logs;
   saveDemoState(demo);
   return buildDemoResponse(
     demo,
-    `${updates.length} slot hasil deteksi AI disinkronkan (${changedCount} perubahan status).`
+    `${updates.length} slot hasil deteksi AI disinkronkan (${applied.changedCount} perubahan status).`
   );
 }
 

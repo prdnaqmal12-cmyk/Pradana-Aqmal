@@ -52,12 +52,14 @@ export interface ParkingApiResponse {
 
 export type DetectionAlgorithmMode = "auto" | "roi";
 
-export type VisionEngineType = "gemini-vision" | "canvas-color";
+export type VisionEngineType = "gemini-vision" | "canvas-vision" | "canvas-color";
+
+export type AiScanStatus = SlotStatus | "Perlu Pemeriksaan";
 
 export interface AiScanResultItem {
   slotNumber: number;
   kode_slot: string;
-  status: SlotStatus;
+  status: AiScanStatus;
   keyakinan: number;
   vehicleLabel?: string;
   box_2d: [number, number, number, number]; // [ymin, xmin, ymax, xmax] skala 0-1000
@@ -65,17 +67,19 @@ export interface AiScanResultItem {
 }
 
 export interface VisionScanResponse {
-  status: string;
+  status: "success" | "unreadable";
   engine: VisionEngineType;
   modelLabel: string;
+  fallbackUsed?: boolean;
   inference_ms: number;
   analyzed_at: string;
   total_petak_terdeteksi: number;
+  jumlah_kendaraan?: number;
   jumlah_kosong: number;
   jumlah_terisi: number;
+  jumlah_perlu_pemeriksaan?: number;
+  warningMessage?: string;
   daftar_slot: AiScanResultItem[];
-  fromCache?: boolean;
-  isFallbackCache?: boolean;
 }
 
 export type NavTab = "beranda" | "kamera" | "riwayat" | "pengaturan";

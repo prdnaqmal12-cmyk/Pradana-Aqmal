@@ -48,3 +48,20 @@
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
+.source-tabs {
+  display: flex;
+  overflow-x: auto;
+  white-space: nowrap;
+  flex-wrap: nowrap;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.source-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.source-tabs button {
+  flex-shrink: 0;
+}
+

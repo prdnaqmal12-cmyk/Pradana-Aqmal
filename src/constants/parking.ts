@@ -5,8 +5,6 @@ export const DEFAULT_API_URL =
   "https://script.google.com/macros/s/AKfycbzJL5S9xFZU3jyTUFX3mma-5l_lc5O0HseeBmjSQ-P-rQm2meJybKhaaukE4kWmpC_a/exec";
 
 export const STORAGE_API_URL_KEY = "parkirku_apps_script_url";
-export const STORAGE_GEMINI_API_KEY = "parkirku_gemini_api_key";
-export const STORAGE_SCAN_CACHE_KEY = "parkirku_scan_cache_v1";
 export const STORAGE_DEMO_STATE_KEY = "parkirku_demo_state_v1";
 export const DEFAULT_TARIF_PER_JAM = 5000;
 
