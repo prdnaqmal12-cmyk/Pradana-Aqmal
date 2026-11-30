@@ -1,0 +1,6 @@
+{
+  "name": "ParkirKu AI — Deteksi Slot Parkir Mobil Kosong Real-Time",
+  "description": "Aplikasi pemantauan dan deteksi slot parkir mobil kosong real-time berbasis Gemini Vision AI dan sinkronisasi Google Sheets.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
