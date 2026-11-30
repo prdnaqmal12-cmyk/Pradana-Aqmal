@@ -28,6 +28,10 @@ import {
   updateSlotAction,
 } from "./services/parkingApi";
 import {
+  getSavedGeminiApiKey,
+  setSavedGeminiApiKey,
+} from "./services/parkingVision";
+import {
   NavTab,
   ParkingApiResponse,
   ParkingLog,
@@ -59,6 +63,9 @@ const NAV_ITEMS: Array<{
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("beranda");
   const [apiUrl, setApiUrl] = useState<string>(() => getSavedApiUrl());
+  const [geminiApiKey, setGeminiApiKey] = useState<string>(() =>
+    getSavedGeminiApiKey()
+  );
 
   const [slots, setSlots] = useState<ParkingSlot[]>(() => createInitialDemoSlots());
   const [logs, setLogs] = useState<ParkingLog[]>(() => createInitialDemoLogs());
@@ -78,13 +85,29 @@ export default function App() {
 
   const isConnectedSheets = isValidAppsScriptUrl(apiUrl);
 
-  const notify = useCallback((type: "success" | "error" | "info", text: string) => {
-    const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-2), { id, type, text }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
-  }, []);
+  const notify = useCallback(
+    (
+      type: "success" | "error" | "info",
+      text: string,
+      options?: { actionLabel?: string; onAction?: () => void; durationMs?: number }
+    ) => {
+      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [
+        ...prev.slice(-2),
+        {
+          id,
+          type,
+          text,
+          actionLabel: options?.actionLabel,
+          onAction: options?.onAction,
+        },
+      ]);
+      setTimeout(() => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      }, options?.durationMs ?? 4500);
+    },
+    []
+  );
 
   const applyApiResponse = useCallback((data: ParkingApiResponse) => {
     setSlots(data.slots);
@@ -125,6 +148,16 @@ export default function App() {
     setApiUrl(normalized);
     await loadData(normalized, true);
     notify("success", "Terhubung ke Google Sheets dan data berhasil disinkronkan.");
+  };
+
+  const handleSaveGeminiApiKey = (newKey: string) => {
+    const saved = setSavedGeminiApiKey(newKey);
+    setGeminiApiKey(saved);
+    if (saved) {
+      notify("success", "API Key pribadi disimpan. Kini menggunakan API Key pribadi.");
+    } else {
+      notify("info", "API Key pribadi dihapus. Kembali ke API bawaan AI Studio.");
+    }
   };
 
   const handleSaveSlotStatus = async (
@@ -394,6 +427,7 @@ export default function App() {
                   <CameraScannerView
                     slots={slots}
                     isConnectedSheets={isConnectedSheets}
+                    geminiApiKey={geminiApiKey}
                     onBatchSync={handleBatchSync}
                     onSaveRoi={handleSaveRoi}
                     onNotify={notify}
@@ -406,7 +440,9 @@ export default function App() {
                   <SettingsView
                     slots={slots}
                     apiUrl={apiUrl}
+                    geminiApiKey={geminiApiKey}
                     onSaveApiUrl={handleSaveApiUrl}
+                    onSaveGeminiApiKey={handleSaveGeminiApiKey}
                     onAddSlot={handleAddSlot}
                     onDeleteSlot={handleDeleteSlot}
                     onResetAllSlots={handleResetAllSlots}
@@ -462,29 +498,43 @@ export default function App() {
         onSaveUrl={handleSaveApiUrl}
       />
 
-      {/* Notifikasi Toast */}
+      {/* Notifikasi Toast Ringkas Pojok Kanan Bawah */}
       {toasts.length > 0 && (
-        <div className="fixed bottom-20 lg:bottom-6 right-4 z-50 flex flex-col gap-2 max-w-sm w-[calc(100%-2rem)] pointer-events-none">
+        <div className="fixed bottom-20 lg:bottom-5 right-4 z-50 flex flex-col items-end gap-2 max-w-[320px] w-[calc(100%-2rem)] pointer-events-none">
           {toasts.map((toast) => (
             <div
               key={toast.id}
               role="status"
-              className={`pointer-events-auto px-4 py-3 rounded-xl shadow-lg border text-xs sm:text-sm font-semibold flex items-center justify-between gap-3 ${
+              className={`pointer-events-auto w-full px-3.5 py-2.5 rounded-xl shadow-lg border text-xs font-medium flex items-start justify-between gap-2.5 ${
                 toast.type === "success"
-                  ? "bg-emerald-900 text-white border-emerald-700"
+                  ? "bg-emerald-950/95 text-white border-emerald-700"
                   : toast.type === "error"
-                  ? "bg-rose-900 text-white border-rose-700"
-                  : "bg-slate-900 text-white border-slate-700"
+                  ? "bg-rose-950/95 text-white border-rose-700"
+                  : "bg-slate-900/95 text-white border-slate-700"
               }`}
             >
-              <span>{toast.text}</span>
+              <div className="flex-1 min-w-0 leading-snug">
+                <p>{toast.text}</p>
+                {toast.actionLabel && toast.onAction && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToasts((prev) => prev.filter((t) => t.id !== toast.id));
+                      toast.onAction?.();
+                    }}
+                    className="mt-1.5 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                  >
+                    {toast.actionLabel}
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => setToasts((prev) => prev.filter((t) => t.id !== toast.id))}
-                className="p-1 rounded-lg hover:bg-white/10 shrink-0"
+                className="p-1 rounded-lg hover:bg-white/15 shrink-0 cursor-pointer"
                 aria-label="Tutup notifikasi"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
           ))}

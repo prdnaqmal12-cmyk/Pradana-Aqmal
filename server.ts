@@ -13,6 +13,7 @@ const GEMINI_VISION_MODEL = "gemini-4-hydrogen";
 interface ScanParkingBody {
   imageBase64?: string;
   mimeType?: string;
+  apiKey?: string;
 }
 
 interface GeminiParkingSlotRaw {
@@ -73,11 +74,27 @@ function formatGeminiErrorMessage(err: unknown): { status: number; message: stri
     };
   }
 
-  if (code === 429 || lower.includes("resource_exhausted") || lower.includes("quota")) {
+  if (
+    code === 429 ||
+    lower.includes("429") ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("quota")
+  ) {
     return {
       status: 429,
-      message:
-        "Kuota Gemini API terlampaui (429). Coba lagi beberapa saat atau periksa kuota di Settings > Secrets.",
+      message: "Kuota sementara habis. Coba lagi dalam 1 menit.",
+    };
+  }
+
+  if (
+    code === 503 ||
+    lower.includes("503") ||
+    lower.includes("unavailable") ||
+    lower.includes("overloaded")
+  ) {
+    return {
+      status: 503,
+      message: "API sedang sibuk. Silakan coba lagi beberapa saat.",
     };
   }
 
@@ -97,11 +114,10 @@ async function startServer() {
 
   app.post("/api/scan-parking", async (req, res) => {
     const body = (req.body || {}) as ScanParkingBody;
-    const effectiveApiKey = (
-      process.env.GEMINI_API_KEY ||
-      process.env.API_KEY ||
-      ""
-    ).trim();
+    const customApiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+    const effectiveApiKey =
+      customApiKey ||
+      (process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
 
     if (!effectiveApiKey) {
       res.status(500).json({
@@ -159,96 +175,83 @@ Balas dalam JSON:
       },
     });
 
-    const maxAttempts = 3;
-    let lastError: unknown = null;
-
-    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      try {
-        const response = await ai.models.generateContent({
-          model: GEMINI_VISION_MODEL,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType,
-                  data: body.imageBase64,
+    try {
+      const response = await ai.models.generateContent({
+        model: GEMINI_VISION_MODEL,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType,
+                data: body.imageBase64,
+              },
+            },
+            {
+              text: promptText,
+            },
+          ],
+        },
+        config: {
+          responseMimeType: "application/json",
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.LOW,
+          },
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              total_visible_slots: { type: Type.INTEGER },
+              occupied_count: { type: Type.INTEGER },
+              empty_count: { type: Type.INTEGER },
+              slots: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    slot_number: { type: Type.INTEGER },
+                    status: { type: Type.STRING },
+                    confidence: { type: Type.NUMBER },
+                    bbox: {
+                      type: Type.ARRAY,
+                      items: { type: Type.INTEGER },
+                    },
+                  },
+                  required: ["slot_number", "status", "confidence", "bbox"],
                 },
               },
-              {
-                text: promptText,
-              },
+            },
+            required: [
+              "total_visible_slots",
+              "occupied_count",
+              "empty_count",
+              "slots",
             ],
           },
-          config: {
-            responseMimeType: "application/json",
-            thinkingConfig: {
-              thinkingLevel: ThinkingLevel.LOW,
-            },
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                total_visible_slots: { type: Type.INTEGER },
-                occupied_count: { type: Type.INTEGER },
-                empty_count: { type: Type.INTEGER },
-                slots: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      slot_number: { type: Type.INTEGER },
-                      status: { type: Type.STRING },
-                      confidence: { type: Type.NUMBER },
-                      bbox: {
-                        type: Type.ARRAY,
-                        items: { type: Type.INTEGER },
-                      },
-                    },
-                    required: ["slot_number", "status", "confidence", "bbox"],
-                  },
-                },
-              },
-              required: [
-                "total_visible_slots",
-                "occupied_count",
-                "empty_count",
-                "slots",
-              ],
-            },
-          },
-        });
+        },
+      });
 
-        const rawText = (response.text ?? "{}").trim();
-        const parsed = JSON.parse(rawText) as Partial<GeminiParkingResponseRaw>;
-        const slotsList = Array.isArray(parsed.slots) ? parsed.slots : [];
-        const occupiedCount = slotsList.filter(
-          (s) => String(s.status).toUpperCase() === "TERISI"
-        ).length;
-        const emptyCount = slotsList.length - occupiedCount;
+      const rawText = (response.text ?? "{}").trim();
+      const parsed = JSON.parse(rawText) as Partial<GeminiParkingResponseRaw>;
+      const slotsList = Array.isArray(parsed.slots) ? parsed.slots : [];
+      const occupiedCount = slotsList.filter(
+        (s) => String(s.status).toUpperCase() === "TERISI"
+      ).length;
+      const emptyCount = slotsList.length - occupiedCount;
 
-        res.json({
-          status: "success",
-          model: GEMINI_VISION_MODEL,
-          total_visible_slots: slotsList.length,
-          occupied_count: occupiedCount,
-          empty_count: emptyCount,
-          slots: slotsList,
-        });
-        return;
-      } catch (err: unknown) {
-        lastError = err;
-        if (attempt < maxAttempts && isRetryableError(err)) {
-          await new Promise((resolve) => setTimeout(resolve, 650 * attempt));
-          continue;
-        }
-        break;
-      }
+      res.json({
+        status: "success",
+        model: GEMINI_VISION_MODEL,
+        total_visible_slots: slotsList.length,
+        occupied_count: occupiedCount,
+        empty_count: emptyCount,
+        slots: slotsList,
+      });
+    } catch (err: unknown) {
+      const formatted = formatGeminiErrorMessage(err);
+      res.status(formatted.status).json({
+        status: "error",
+        message: formatted.message,
+      });
     }
-
-    const formatted = formatGeminiErrorMessage(lastError);
-    res.status(formatted.status).json({
-      status: "error",
-      message: formatted.message,
-    });
   });
 
   if (process.env.NODE_ENV !== "production") {

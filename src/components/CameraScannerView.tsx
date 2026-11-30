@@ -4,6 +4,7 @@ import {
   Camera,
   CheckCircle2,
   CloudUpload,
+  Database,
   Eye,
   EyeOff,
   Loader2,
@@ -28,18 +29,30 @@ import { buildEffectiveRoiMap, parseRoi } from "../constants/parking";
 import {
   detectParkingWithGemini,
   detectSimulationCanvasByColor,
+  GeminiBusyNoCacheError,
 } from "../services/parkingVision";
 
 type SourceMode = "kamera" | "upload" | "simulasi";
 
+interface NotifyOptions {
+  actionLabel?: string;
+  onAction?: () => void;
+  durationMs?: number;
+}
+
 interface CameraScannerViewProps {
   slots: ParkingSlot[];
   isConnectedSheets: boolean;
+  geminiApiKey: string;
   onBatchSync: (
     updates: Array<{ kode_slot: string; status: SlotStatus; plat_nomor: string }>
   ) => Promise<void>;
   onSaveRoi: (kode_slot: string, koordinat_roi: string) => Promise<void>;
-  onNotify: (type: "success" | "error" | "info", text: string) => void;
+  onNotify: (
+    type: "success" | "error" | "info",
+    text: string,
+    options?: NotifyOptions
+  ) => void;
 }
 
 const SIM_CAR_PALETTE = [
@@ -53,9 +66,12 @@ const SIM_CAR_PALETTE = [
   "#0D9488", // Tosca
 ];
 
+const POST_SCAN_COOLDOWN_SEC = 30;
+
 export function CameraScannerView({
   slots,
   isConnectedSheets,
+  geminiApiKey,
   onBatchSync,
   onNotify,
 }: CameraScannerViewProps) {
@@ -74,25 +90,45 @@ export function CameraScannerView({
   const [showBoxes, setShowBoxes] = useState<boolean>(true);
   const [draftRois, setDraftRois] = useState<Record<string, RoiBox>>({});
 
-  // Scan & Sync state
+  // Scan, 429 60s Wait, Cache & 30s Cooldown state
   const [isScanning, setIsScanning] = useState(false);
+  const [wait429Sec, setWait429Sec] = useState(0);
+  const [scanCooldownSec, setScanCooldownSec] = useState(0);
+  const [isResultFromCache, setIsResultFromCache] = useState(false);
+  const [busyNotice, setBusyNotice] = useState<string | null>(null);
+
   const [isSyncing, setIsSyncing] = useState(false);
   const [scanResults, setScanResults] = useState<AiScanResultItem[]>([]);
   const [lastScanTime, setLastScanTime] = useState<string | null>(null);
   const [lastInferenceMs, setLastInferenceMs] = useState<number | null>(null);
   const [lastEngine, setLastEngine] = useState<VisionEngineType>("gemini-vision");
-  const [autoScanSec, setAutoScanSec] = useState<0 | 15 | 30>(0);
-  const [countdown, setCountdown] = useState<number>(0);
 
   const uploadedImgRef = useRef<HTMLImageElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const simCanvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     setDraftRois(buildEffectiveRoiMap(slots));
   }, [slots]);
+
+  // Abort ongoing waits if component unmounts
+  useEffect(() => {
+    return () => {
+      scanAbortRef.current?.abort();
+    };
+  }, []);
+
+  // 30-second post-scan cooldown countdown
+  useEffect(() => {
+    if (scanCooldownSec <= 0) return;
+    const timer = setTimeout(() => {
+      setScanCooldownSec((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [scanCooldownSec]);
 
   // Initialize simulation occupancy state once based on current slots
   useEffect(() => {
@@ -183,11 +219,9 @@ export function CameraScannerView({
         ? draftRois
         : buildEffectiveRoiMap(slots);
 
-    // Latar belakang aspal abu-abu gelap (#2d2d2d)
     ctx.fillStyle = "#2d2d2d";
     ctx.fillRect(0, 0, W, H);
 
-    // Garis putus-putus jalur tengah netral
     ctx.strokeStyle = "rgba(255, 255, 255, 0.25)";
     ctx.lineWidth = 3;
     ctx.setLineDash([28, 22]);
@@ -204,12 +238,10 @@ export function CameraScannerView({
       const sw = (roi.w / 100) * W;
       const sh = (roi.h / 100) * H;
 
-      // Garis parkir putih (#ffffff, opacity 0.6)
       ctx.strokeStyle = "rgba(255, 255, 255, 0.6)";
       ctx.lineWidth = 3;
       ctx.strokeRect(sx, sy, sw, sh);
 
-      // Label kode slot
       ctx.fillStyle = "rgba(255, 255, 255, 0.65)";
       ctx.font = "bold 16px monospace";
       ctx.textAlign = "center";
@@ -272,6 +304,7 @@ export function CameraScannerView({
     });
     setSimOccupancyMap(nextMap);
     setScanResults([]);
+    setIsResultFromCache(false);
     onNotify("info", "Posisi mobil simulasi diacak. Klik Scan untuk deteksi warna slot.");
   };
 
@@ -287,6 +320,8 @@ export function CameraScannerView({
     setScanResults([]);
     setLastScanTime(null);
     setLastInferenceMs(null);
+    setIsResultFromCache(false);
+    setBusyNotice(null);
     setShowBoxes(true);
 
     const reader = new FileReader();
@@ -303,8 +338,37 @@ export function CameraScannerView({
   };
 
   const handleScanAi = useCallback(async () => {
-    if (isScanning) return;
+    if (isScanning || wait429Sec > 0 || scanCooldownSec > 0) return;
+
+    let mediaElement: HTMLImageElement | HTMLVideoElement | null = null;
+    if (sourceMode === "upload") {
+      const img = uploadedImgRef.current;
+      if (!img || !uploadedDataUrl) {
+        onNotify("info", "Silakan pilih foto area parkir dari perangkat terlebih dahulu.");
+        return;
+      }
+      if (!img.complete || img.naturalWidth === 0) {
+        onNotify("info", "Foto sedang dimuat, tunggu sebentar lalu coba lagi.");
+        return;
+      }
+      mediaElement = img;
+    } else if (sourceMode === "kamera") {
+      const video = videoRef.current;
+      if (!video || !cameraActive || video.videoWidth === 0) {
+        onNotify("info", "Kamera belum aktif. Pastikan izin kamera telah diberikan.");
+        return;
+      }
+      mediaElement = video;
+    }
+
+    scanAbortRef.current?.abort();
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+
     setIsScanning(true);
+    setWait429Sec(0);
+    setBusyNotice(null);
+
     try {
       if (sourceMode === "simulasi") {
         const canvas = simCanvasRef.current;
@@ -320,6 +384,7 @@ export function CameraScannerView({
         setLastScanTime(res.analyzed_at);
         setLastInferenceMs(res.inference_ms);
         setLastEngine(res.engine);
+        setIsResultFromCache(false);
         setShowBoxes(true);
         onNotify(
           "success",
@@ -328,36 +393,40 @@ export function CameraScannerView({
         return;
       }
 
-      let mediaElement: HTMLImageElement | HTMLVideoElement;
-      if (sourceMode === "upload") {
-        const img = uploadedImgRef.current;
-        if (!img || !uploadedDataUrl) {
-          throw new Error("Silakan pilih foto area parkir dari perangkat terlebih dahulu.");
-        }
-        if (!img.complete || img.naturalWidth === 0) {
-          throw new Error("Foto sedang dimuat, tunggu sebentar lalu coba lagi.");
-        }
-        mediaElement = img;
-      } else {
-        const video = videoRef.current;
-        if (!video || !cameraActive || video.videoWidth === 0) {
-          throw new Error("Kamera belum aktif. Pastikan izin kamera telah diberikan.");
-        }
-        mediaElement = video;
-      }
+      if (!mediaElement) return;
 
       const res = await detectParkingWithGemini({
         mediaElement,
         fixedSlots: slots,
+        apiKey: geminiApiKey,
+        signal: controller.signal,
+        onWaiting429Start: (waitSeconds) => {
+          setWait429Sec(waitSeconds);
+          setBusyNotice(`API sibuk, mencoba ulang dalam 60s... (${waitSeconds}s)`);
+        },
+        onWaiting429Tick: (remainingSeconds) => {
+          setWait429Sec(remainingSeconds);
+          if (remainingSeconds > 0) {
+            setBusyNotice(`API sibuk, mencoba ulang dalam 60s... (${remainingSeconds}s)`);
+          } else {
+            setBusyNotice(null);
+          }
+        },
       });
 
       setScanResults(res.daftar_slot);
       setLastScanTime(res.analyzed_at);
       setLastInferenceMs(res.inference_ms);
       setLastEngine(res.engine);
+      setIsResultFromCache(Boolean(res.fromCache));
+      setBusyNotice(null);
       setShowBoxes(true);
 
-      if (res.total_petak_terdeteksi === 0) {
+      if (res.isFallbackCache) {
+        onNotify("info", "API sedang sibuk. Menampilkan hasil tersimpan terakhir.");
+      } else if (res.fromCache) {
+        onNotify("info", "Hasil tersimpan (tidak pakai kuota).");
+      } else if (res.total_petak_terdeteksi === 0) {
         onNotify(
           "info",
           "Gemini Vision tidak menemukan petak parkir pada gambar ini. Pastikan foto memperlihatkan marka/garis parkir dengan jelas."
@@ -369,40 +438,38 @@ export function CameraScannerView({
         );
       }
     } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      if (err instanceof GeminiBusyNoCacheError) {
+        // Jangan tampilkan error merah untuk 429 — tampilkan info halus saja
+        setBusyNotice(err.message);
+        onNotify("info", err.message);
+        return;
+      }
       const message =
         err instanceof Error ? err.message : "Gagal menjalankan deteksi slot parkir.";
       onNotify("error", message);
     } finally {
       setIsScanning(false);
+      setWait429Sec(0);
+      // Cooldown 30 detik setelah scan Gemini Vision
+      if (sourceMode !== "simulasi") {
+        setScanCooldownSec(POST_SCAN_COOLDOWN_SEC);
+      }
     }
   }, [
     isScanning,
+    wait429Sec,
+    scanCooldownSec,
     sourceMode,
     slots,
     draftRois,
     uploadedDataUrl,
     cameraActive,
+    geminiApiKey,
     onNotify,
   ]);
-
-  // Auto-Scan Timer
-  useEffect(() => {
-    if (autoScanSec === 0) {
-      setCountdown(0);
-      return;
-    }
-    setCountdown(autoScanSec);
-    const interval = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          handleScanAi();
-          return autoScanSec;
-        }
-        return prev - 1;
-      });
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [autoScanSec, handleScanAi]);
 
   const handleToggleScanResultStatus = (slotNumber: number) => {
     setScanResults((prev) =>
@@ -414,10 +481,6 @@ export function CameraScannerView({
     );
   };
 
-  /**
-   * Memetakan hasil deteksi di foto (slot 1, 2, 3...) secara berurutan ke slot Google Sheets (A-01, A-02, dst.)
-   * sesuai jumlah yang terdeteksi.
-   */
   const handleSyncToSheets = async () => {
     if (scanResults.length === 0) return;
     setIsSyncing(true);
@@ -455,6 +518,25 @@ export function CameraScannerView({
     (sourceMode === "kamera" && cameraActive) ||
     sourceMode === "simulasi";
 
+  const scanDisabled = isScanning || wait429Sec > 0 || scanCooldownSec > 0;
+
+  const scanButtonLabel = useMemo(() => {
+    if (wait429Sec > 0) {
+      return `API sibuk, mencoba ulang dalam 60s... (${wait429Sec}s)`;
+    }
+    if (isScanning) {
+      return sourceMode === "simulasi"
+        ? "Mendeteksi Slot Simulasi..."
+        : "Menganalisis dengan Gemini Vision...";
+    }
+    if (scanCooldownSec > 0 && sourceMode !== "simulasi") {
+      return `Scan tersedia dalam ${scanCooldownSec}s...`;
+    }
+    return sourceMode === "simulasi"
+      ? "Scan Warna Slot Simulasi"
+      : "Scan & Deteksi dengan AI";
+  }, [wait429Sec, isScanning, scanCooldownSec, sourceMode]);
+
   return (
     <div className="space-y-5">
       {/* Status Mesin Deteksi Hybrid + Pilihan Mode Algoritma */}
@@ -466,14 +548,26 @@ export function CameraScannerView({
               <span>Simulasi Kanvas • Deteksi Warna Slot Langsung</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
-              <Sparkles className="w-4 h-4 text-[#10B981]" />
-              <span>Gemini Vision AI Siap • Deteksi Berbasis Marka Foto</span>
-            </span>
+            <>
+              <span className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold">
+                <Sparkles className="w-4 h-4 text-[#10B981]" />
+                <span>Gemini Vision AI Siap • Kompresi 512×512 + Cache</span>
+              </span>
+              <span
+                className={`inline-flex items-center px-2.5 py-1.5 rounded-xl border text-xs font-semibold ${
+                  geminiApiKey.trim()
+                    ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                    : "bg-indigo-50 border-indigo-200 text-indigo-700"
+                }`}
+              >
+                {geminiApiKey.trim()
+                  ? "✅ Menggunakan API Key Pribadi"
+                  : "⚡ Menggunakan API Bawaan AI Studio"}
+              </span>
+            </>
           )}
         </div>
 
-        {/* Sakelar Algoritma (keduanya menggunakan deteksi visual berbasis gambar Gemini Vision) */}
         {sourceMode !== "simulasi" && (
           <div className="flex flex-wrap items-center gap-2">
             <div
@@ -559,9 +653,9 @@ export function CameraScannerView({
           </button>
         </div>
 
-        {/* Toggle Kotak Deteksi & Auto-Scan */}
-        <div className="flex flex-wrap items-center gap-2">
-          {scanResults.length > 0 && (
+        {/* Toggle Kotak Deteksi */}
+        {scanResults.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={() => setShowBoxes((prev) => !prev)}
@@ -583,28 +677,8 @@ export function CameraScannerView({
                 </>
               )}
             </button>
-          )}
-
-          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700">
-            <Timer className="w-4 h-4 text-indigo-600" />
-            <span>Auto-Scan:</span>
-            <select
-              aria-label="Interval Auto-Scan"
-              value={autoScanSec}
-              onChange={(e) => setAutoScanSec(Number(e.target.value) as 0 | 15 | 30)}
-              className="bg-transparent font-bold text-indigo-700 focus:outline-none cursor-pointer"
-            >
-              <option value={0}>Off</option>
-              <option value={15}>15 Detik</option>
-              <option value={30}>30 Detik</option>
-            </select>
-            {autoScanSec > 0 && (
-              <span className="font-mono text-[11px] text-indigo-600 tabular-nums">
-                ({countdown}d)
-              </span>
-            )}
           </div>
-        </div>
+        )}
       </div>
 
       {/* Viewfinder Utama */}
@@ -637,7 +711,7 @@ export function CameraScannerView({
           className="hidden"
         />
 
-        {/* Container Viewfinder: inline-block mx-auto agar pas 1:1 dengan rasio gambar */}
+        {/* Container Viewfinder */}
         <div className="w-full flex justify-center">
           {sourceMode === "upload" && !uploadedDataUrl && (
             <div className="w-full min-h-[280px] rounded-xl bg-slate-950 border border-slate-800 p-8 text-center flex flex-col items-center justify-center">
@@ -648,7 +722,7 @@ export function CameraScannerView({
                 Pilih Foto Area Parkir dari Perangkat
               </p>
               <p className="mt-1.5 text-xs text-slate-400 max-w-md leading-relaxed">
-                Unggah foto top-down / aerial area parkir (berapa pun jumlah slotnya). Gemini Vision AI akan mendeteksi hanya petak parkir yang terlihat sesuai garis putih pada gambar.
+                Unggah foto top-down / aerial area parkir. Gambar dikompresi maksimal 512×512px JPEG (60%) dan hasil tersimpan otomatis di cache agar tidak memakan kuota saat scan ulang.
               </p>
               <button
                 type="button"
@@ -748,7 +822,7 @@ export function CameraScannerView({
                 </>
               )}
 
-              {/* Overlay Bounding Box: hanya menampilkan box sesuai slot yang TERDETEKSI di foto */}
+              {/* Overlay Bounding Box */}
               {showBoxes && scanResults.length > 0 && (
                 <div className="absolute inset-0 z-10 pointer-events-none">
                   {scanResults.map((slot) => {
@@ -795,7 +869,9 @@ export function CameraScannerView({
                 <div className="absolute inset-0 z-30 pointer-events-none bg-indigo-950/20">
                   <div className="w-full h-1.5 bg-gradient-to-r from-emerald-400/20 via-emerald-400 to-emerald-400/20 shadow-[0_0_20px_4px_rgba(16,185,129,0.7)] animate-scan-laser" />
                   <div className="absolute bottom-3 left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] max-w-sm text-center px-4 py-2 rounded-xl bg-slate-900/95 text-emerald-300 text-xs font-semibold border border-emerald-500/40 shadow-lg">
-                    {sourceMode === "simulasi"
+                    {wait429Sec > 0
+                      ? `API sibuk, mencoba ulang dalam 60s... (${wait429Sec}s)`
+                      : sourceMode === "simulasi"
                       ? "Mendeteksi warna slot di kanvas simulasi..."
                       : "Mendeteksi marka & slot parkir dengan Gemini Vision..."}
                   </div>
@@ -805,14 +881,30 @@ export function CameraScannerView({
           )}
         </div>
 
+        {/* Status Info Non-Error Saat Menunggu 60s (429) */}
+        {busyNotice && (
+          <div className="px-4 py-2.5 rounded-xl bg-amber-50 border border-amber-200 flex items-center gap-2 text-xs sm:text-sm font-semibold text-amber-900">
+            <Timer className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>{busyNotice}</span>
+          </div>
+        )}
+
         {/* Statistik Ringkas Tepat di Bawah Gambar */}
         {scanResults.length > 0 && (
           <div className="px-4 py-2.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs sm:text-sm font-semibold text-slate-800">
-            <span>
-              {dynamicStats.total} slot terdeteksi di foto:{" "}
-              <span className="text-[#EF4444] font-bold">{dynamicStats.terisi} Terisi</span>,{" "}
-              <span className="text-[#10B981] font-bold">{dynamicStats.kosong} Kosong</span>
-            </span>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span>
+                {dynamicStats.total} slot terdeteksi di foto:{" "}
+                <span className="text-[#EF4444] font-bold">{dynamicStats.terisi} Terisi</span>,{" "}
+                <span className="text-[#10B981] font-bold">{dynamicStats.kosong} Kosong</span>
+              </span>
+              {isResultFromCache && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold">
+                  <Database className="w-3 h-3" />
+                  Hasil tersimpan (tidak pakai kuota)
+                </span>
+              )}
+            </div>
             <span className="text-[11px] font-mono text-slate-500">
               Label overlay: TE = Terisi (Merah) · KO = Kosong (Hijau)
             </span>
@@ -824,23 +916,17 @@ export function CameraScannerView({
           <button
             type="button"
             onClick={handleScanAi}
-            disabled={isScanning}
-            className="flex-1 min-h-[52px] px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-65 text-white text-sm sm:text-base font-bold inline-flex items-center justify-center gap-2.5 shadow-sm transition-colors cursor-pointer"
+            disabled={scanDisabled}
+            className="flex-1 min-h-[52px] px-6 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-65 text-white text-sm sm:text-base font-bold inline-flex items-center justify-center gap-2.5 shadow-sm transition-colors cursor-pointer disabled:cursor-not-allowed"
           >
-            {isScanning ? (
+            {isScanning || wait429Sec > 0 ? (
               <Loader2 className="w-5 h-5 animate-spin shrink-0" />
+            ) : scanCooldownSec > 0 && sourceMode !== "simulasi" ? (
+              <Timer className="w-5 h-5 shrink-0" />
             ) : (
               <ScanLine className="w-5 h-5 shrink-0" />
             )}
-            <span>
-              {isScanning
-                ? sourceMode === "simulasi"
-                  ? "Mendeteksi Slot Simulasi..."
-                  : "Menganalisis dengan Gemini Vision..."
-                : sourceMode === "simulasi"
-                ? "Scan Warna Slot Simulasi"
-                : "Scan & Deteksi dengan AI"}
-            </span>
+            <span>{scanButtonLabel}</span>
           </button>
 
           {scanResults.length > 0 && (
@@ -898,7 +984,11 @@ export function CameraScannerView({
                 {dynamicStats.total}
               </p>
               <p className="mt-1 text-[11px] text-slate-500 font-mono tabular-nums">
-                {lastInferenceMs ? `Waktu ${lastInferenceMs}ms` : "Selesai"}
+                {isResultFromCache
+                  ? "Dari cache lokal"
+                  : lastInferenceMs
+                  ? `Waktu ${lastInferenceMs}ms`
+                  : "Selesai"}
               </p>
             </div>
           </section>
@@ -906,11 +996,18 @@ export function CameraScannerView({
           <section className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-base font-bold text-slate-900">
-                  {lastEngine === "canvas-color"
-                    ? "Hasil Deteksi Warna Slot (Kanvas Simulasi)"
-                    : "Hasil Deteksi Visual Berbasis Foto (Gemini Vision)"}
-                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-base font-bold text-slate-900">
+                    {lastEngine === "canvas-color"
+                      ? "Hasil Deteksi Warna Slot (Kanvas Simulasi)"
+                      : "Hasil Deteksi Visual Berbasis Foto (Gemini Vision)"}
+                  </h2>
+                  {isResultFromCache && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-semibold">
+                      Hasil tersimpan (tidak pakai kuota)
+                    </span>
+                  )}
+                </div>
                 <p className="text-xs text-slate-500">
                   Urutan slot foto (1, 2, 3...) dipetakan otomatis ke slot Sheets ({slots[0]?.kode_slot || "A-01"}, dst.). Ketuk kartu untuk koreksi manual.
                   {lastScanTime

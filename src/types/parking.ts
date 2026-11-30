@@ -74,6 +74,8 @@ export interface VisionScanResponse {
   jumlah_kosong: number;
   jumlah_terisi: number;
   daftar_slot: AiScanResultItem[];
+  fromCache?: boolean;
+  isFallbackCache?: boolean;
 }
 
 export type NavTab = "beranda" | "kamera" | "riwayat" | "pengaturan";
@@ -82,4 +84,6 @@ export interface ToastMessage {
   id: string;
   type: "success" | "error" | "info";
   text: string;
+  actionLabel?: string;
+  onAction?: () => void;
 }

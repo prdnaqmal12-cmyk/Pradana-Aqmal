@@ -1,6 +1,9 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
   Link2,
   Loader2,
   Plus,
@@ -16,7 +19,9 @@ import { testAppsScriptConnection } from "../services/parkingApi";
 interface SettingsViewProps {
   slots: ParkingSlot[];
   apiUrl: string;
+  geminiApiKey: string;
   onSaveApiUrl: (url: string) => Promise<void>;
+  onSaveGeminiApiKey: (key: string) => void;
   onAddSlot: (params: {
     kode_slot: string;
     zona: string;
@@ -29,12 +34,16 @@ interface SettingsViewProps {
 export function SettingsView({
   slots,
   apiUrl,
+  geminiApiKey,
   onSaveApiUrl,
+  onSaveGeminiApiKey,
   onAddSlot,
   onDeleteSlot,
   onResetAllSlots,
 }: SettingsViewProps) {
   const [urlInput, setUrlInput] = useState(apiUrl || DEFAULT_API_URL);
+  const [geminiKeyInput, setGeminiKeyInput] = useState(geminiApiKey);
+  const [showGeminiKey, setShowGeminiKey] = useState(false);
 
   const [testingUrl, setTestingUrl] = useState(false);
   const [savingUrl, setSavingUrl] = useState(false);
@@ -51,6 +60,10 @@ export function SettingsView({
   const [deletingCode, setDeletingCode] = useState<string | null>(null);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [resetting, setResetting] = useState(false);
+
+  useEffect(() => {
+    setGeminiKeyInput(geminiApiKey);
+  }, [geminiApiKey]);
 
   const handleTestConnection = async () => {
     setTestingUrl(true);
@@ -74,6 +87,16 @@ export function SettingsView({
     } finally {
       setSavingUrl(false);
     }
+  };
+
+  const handleSaveGeminiKeySubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    onSaveGeminiApiKey(geminiKeyInput.trim());
+  };
+
+  const handleClearGeminiKey = () => {
+    setGeminiKeyInput("");
+    onSaveGeminiApiKey("");
   };
 
   const handleAddSlotSubmit = async (e: React.FormEvent) => {
@@ -111,6 +134,8 @@ export function SettingsView({
     }
   };
 
+  const hasSavedGeminiKey = Boolean(geminiApiKey.trim());
+
   return (
     <div className="space-y-6">
       {/* Status Otomatis Gemini Vision API */}
@@ -126,6 +151,90 @@ export function SettingsView({
             Deteksi slot parkir top-down pada mode Upload Foto dan Kamera Live siap digunakan langsung tanpa konfigurasi API Key manual.
           </p>
         </div>
+      </section>
+
+      {/* Card Gunakan API Key Sendiri (Opsional) */}
+      <section className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+              <KeyRound className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-900">
+                Gunakan API Key Sendiri (Opsional)
+              </h2>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                Jika API bawaan terkena batas kuota, masukkan API Key pribadi Anda untuk limit lebih tinggi (15 req/menit, gratis).
+              </p>
+            </div>
+          </div>
+
+          <span
+            className={`px-2.5 py-1 rounded-lg text-xs font-semibold border whitespace-nowrap ${
+              hasSavedGeminiKey
+                ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                : "bg-indigo-50 border-indigo-200 text-indigo-700"
+            }`}
+          >
+            {hasSavedGeminiKey
+              ? "✅ Menggunakan API Key Pribadi"
+              : "⚡ Menggunakan API Bawaan AI Studio"}
+          </span>
+        </div>
+
+        <form onSubmit={handleSaveGeminiKeySubmit} className="space-y-3">
+          <div>
+            <label
+              htmlFor="settings-gemini-api-key"
+              className="block text-xs font-semibold text-slate-700 mb-1.5"
+            >
+              Gemini API Key Pribadi
+            </label>
+            <div className="relative">
+              <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                id="settings-gemini-api-key"
+                type={showGeminiKey ? "text" : "password"}
+                value={geminiKeyInput}
+                onChange={(e) => setGeminiKeyInput(e.target.value)}
+                placeholder="Tempel API Key pribadi (AIzaSy...)"
+                autoComplete="off"
+                className="w-full h-11 pl-10 pr-12 rounded-xl border border-slate-300 font-mono text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowGeminiKey((prev) => !prev)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                aria-label={showGeminiKey ? "Sembunyikan API Key" : "Tampilkan API Key"}
+              >
+                {showGeminiKey ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="submit"
+              className="min-h-[44px] px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold cursor-pointer"
+            >
+              Simpan API Key
+            </button>
+            {hasSavedGeminiKey && (
+              <button
+                type="button"
+                onClick={handleClearGeminiKey}
+                className="min-h-[44px] px-4 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-sm font-semibold cursor-pointer"
+              >
+                Hapus
+              </button>
+            )}
+          </div>
+        </form>
       </section>
 
       {/* Pengaturan Koneksi Google Apps Script */}

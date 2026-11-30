@@ -1,10 +1,181 @@
-import { buildEffectiveRoiMap } from "../constants/parking";
+import {
+  buildEffectiveRoiMap,
+  STORAGE_GEMINI_API_KEY,
+  STORAGE_SCAN_CACHE_KEY,
+} from "../constants/parking";
 import {
   AiScanResultItem,
   ParkingSlot,
   RoiBox,
   VisionScanResponse,
 } from "../types/parking";
+
+export function getSavedGeminiApiKey(): string {
+  try {
+    return (localStorage.getItem(STORAGE_GEMINI_API_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function setSavedGeminiApiKey(apiKey: string): string {
+  const cleaned = apiKey.trim();
+  try {
+    if (cleaned) {
+      localStorage.setItem(STORAGE_GEMINI_API_KEY, cleaned);
+    } else {
+      localStorage.removeItem(STORAGE_GEMINI_API_KEY);
+    }
+  } catch {
+    // Ignore storage error
+  }
+  return cleaned;
+}
+
+const WAIT_429_RETRY_SECONDS = 60;
+const MAX_CACHE_ENTRIES = 15;
+
+export class GeminiBusyNoCacheError extends Error {
+  constructor(
+    message = "API sedang sibuk dan belum ada hasil tersimpan. Silakan coba beberapa saat lagi."
+  ) {
+    super(message);
+    this.name = "GeminiBusyNoCacheError";
+  }
+}
+
+class RetryableVisionError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "RetryableVisionError";
+    this.status = status;
+  }
+}
+
+interface StoredScanCache {
+  lastHash: string | null;
+  entries: Record<string, VisionScanResponse>;
+  order: string[];
+}
+
+const memoryCache: StoredScanCache = {
+  lastHash: null,
+  entries: {},
+  order: [],
+};
+
+function loadScanCache(): StoredScanCache {
+  try {
+    const raw = localStorage.getItem(STORAGE_SCAN_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StoredScanCache>;
+      if (parsed && typeof parsed.entries === "object" && parsed.entries) {
+        return {
+          lastHash: typeof parsed.lastHash === "string" ? parsed.lastHash : null,
+          entries: parsed.entries,
+          order: Array.isArray(parsed.order) ? parsed.order : Object.keys(parsed.entries),
+        };
+      }
+    }
+  } catch {
+    // Ignore storage parse error
+  }
+  return memoryCache;
+}
+
+function persistScanCache(cache: StoredScanCache): void {
+  memoryCache.lastHash = cache.lastHash;
+  memoryCache.entries = cache.entries;
+  memoryCache.order = cache.order;
+  try {
+    localStorage.setItem(STORAGE_SCAN_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // Ignore storage quota error
+  }
+}
+
+function getCachedScanByHash(
+  hash: string,
+  fixedSlots: ParkingSlot[]
+): VisionScanResponse | null {
+  const cache = loadScanCache();
+  const hit = cache.entries[hash];
+  if (!hit) return null;
+  return {
+    ...hit,
+    daftar_slot: hit.daftar_slot.map((item, idx) => ({
+      ...item,
+      kode_slot: fixedSlots[idx]?.kode_slot || item.kode_slot,
+    })),
+    fromCache: true,
+    isFallbackCache: false,
+  };
+}
+
+export function getLastCachedScan(
+  fixedSlots: ParkingSlot[]
+): VisionScanResponse | null {
+  const cache = loadScanCache();
+  const targetHash =
+    cache.lastHash || (cache.order.length > 0 ? cache.order[cache.order.length - 1] : null);
+  if (!targetHash) return null;
+  const hit = cache.entries[targetHash];
+  if (!hit) return null;
+  return {
+    ...hit,
+    daftar_slot: hit.daftar_slot.map((item, idx) => ({
+      ...item,
+      kode_slot: fixedSlots[idx]?.kode_slot || item.kode_slot,
+    })),
+    fromCache: true,
+    isFallbackCache: true,
+  };
+}
+
+function saveScanToCache(hash: string, response: VisionScanResponse): void {
+  const cache = loadScanCache();
+  const nextOrder = cache.order.filter((k) => k !== hash);
+  nextOrder.push(hash);
+  const nextEntries: Record<string, VisionScanResponse> = {
+    ...cache.entries,
+    [hash]: { ...response, fromCache: false, isFallbackCache: false },
+  };
+  while (nextOrder.length > MAX_CACHE_ENTRIES) {
+    const oldest = nextOrder.shift();
+    if (oldest) delete nextEntries[oldest];
+  }
+  persistScanCache({
+    lastHash: hash,
+    entries: nextEntries,
+    order: nextOrder,
+  });
+}
+
+async function computeImageHash(base64: string): Promise<string> {
+  try {
+    if (typeof crypto !== "undefined" && crypto.subtle) {
+      const encoded = new TextEncoder().encode(base64);
+      const digest = await crypto.subtle.digest("SHA-256", encoded);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+  } catch {
+    // Fallback to deterministic FNV-1a
+  }
+
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < base64.length; i++) {
+    const c = base64.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}-${base64.length}`;
+}
 
 function roiToBox2d(roi: RoiBox): [number, number, number, number] {
   const clamp = (val: number) => Math.max(0, Math.min(1000, Math.round(val)));
@@ -28,7 +199,6 @@ function normalizeBox2d(
   if (Array.isArray(raw) && raw.length >= 4) {
     const nums = raw.slice(0, 4).map((v) => Number(v));
     if (nums.every((n) => Number.isFinite(n))) {
-      // Jika AI mengembalikan skala 0..1, konversi ke 0..1000
       const maxVal = Math.max(...nums);
       const scaled =
         maxVal <= 1.05
@@ -45,7 +215,6 @@ function normalizeBox2d(
     }
   }
 
-  // Fallback hanya jika koordinat dari respons tidak lengkap
   const cols = Math.max(1, Math.ceil(Math.max(1, totalFallback) / 2));
   const row = Math.floor(fallbackIndex / cols);
   const col = fallbackIndex % cols;
@@ -57,20 +226,24 @@ function normalizeBox2d(
   return [ymin, xmin, ymax, xmax];
 }
 
+/**
+ * KOMPRES AGRESIF:
+ * Resize gambar ke maksimal 512x512 piksel (menjaga aspect ratio),
+ * kompres ke kualitas JPEG 60%, lalu konversi ke base64 setelah resize.
+ */
 function captureMediaToJpegBase64(
   mediaElement: HTMLImageElement | HTMLVideoElement
 ): { base64: string; mimeType: string } {
   const srcW =
     mediaElement instanceof HTMLImageElement
-      ? mediaElement.naturalWidth || mediaElement.width || 1280
-      : mediaElement.videoWidth || mediaElement.clientWidth || 1280;
+      ? mediaElement.naturalWidth || mediaElement.width || 512
+      : mediaElement.videoWidth || mediaElement.clientWidth || 512;
   const srcH =
     mediaElement instanceof HTMLImageElement
-      ? mediaElement.naturalHeight || mediaElement.height || 720
-      : mediaElement.videoHeight || mediaElement.clientHeight || 720;
+      ? mediaElement.naturalHeight || mediaElement.height || 512
+      : mediaElement.videoHeight || mediaElement.clientHeight || 512;
 
-  const maxSide = 1280;
-  const scale = Math.min(1, maxSide / Math.max(srcW, srcH));
+  const scale = Math.min(1, 512 / srcW, 512 / srcH);
   const targetW = Math.max(1, Math.round(srcW * scale));
   const targetH = Math.max(1, Math.round(srcH * scale));
 
@@ -83,7 +256,7 @@ function captureMediaToJpegBase64(
   }
 
   ctx.drawImage(mediaElement, 0, 0, targetW, targetH);
-  const dataUrl = offscreen.toDataURL("image/jpeg", 0.86);
+  const dataUrl = offscreen.toDataURL("image/jpeg", 0.6);
   const commaIdx = dataUrl.indexOf(",");
   const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
 
@@ -108,27 +281,48 @@ interface ServerScanApiResponse {
   }>;
 }
 
-/**
- * Mode "Upload Foto" & "Kamera Live":
- * Menggunakan Gemini Vision API berbasis visual gambar (tanpa memaksakan grid 16 ROI tetap)
- * sehingga jumlah dan posisi kotak selalu sesuai garis parkir asli di foto.
- */
-export async function detectParkingWithGemini(params: {
-  mediaElement: HTMLImageElement | HTMLVideoElement;
-  fixedSlots: ParkingSlot[];
-}): Promise<VisionScanResponse> {
-  const startedAt = performance.now();
-  const { base64, mimeType } = captureMediaToJpegBase64(params.mediaElement);
+async function waitWithCountdown(
+  seconds: number,
+  onTick?: (remainingSeconds: number) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  for (let remaining = seconds; remaining > 0; remaining--) {
+    if (signal?.aborted) {
+      throw new DOMException("Pemindaian dibatalkan", "AbortError");
+    }
+    onTick?.(remaining);
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, 1000);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException("Pemindaian dibatalkan", "AbortError"));
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  onTick?.(0);
+}
 
+async function callScanParkingOnce(params: {
+  base64: string;
+  mimeType: string;
+  apiKey?: string;
+  signal?: AbortSignal;
+}): Promise<ServerScanApiResponse> {
   const response = await fetch("/api/scan-parking", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
-      imageBase64: base64,
-      mimeType,
+      imageBase64: params.base64,
+      mimeType: params.mimeType,
+      ...(params.apiKey ? { apiKey: params.apiKey } : {}),
     }),
+    signal: params.signal,
   });
 
   const rawText = await response.text();
@@ -139,12 +333,27 @@ export async function detectParkingWithGemini(params: {
     throw new Error("Respons server Gemini Vision tidak valid.");
   }
 
+  if (response.status === 429 || response.status === 503) {
+    throw new RetryableVisionError(
+      data.message || "API sibuk, mencoba ulang dalam 60s...",
+      response.status
+    );
+  }
+
   if (!response.ok || data.status !== "success") {
     throw new Error(
       data.message || `Gagal memanggil Gemini Vision API (HTTP ${response.status}).`
     );
   }
 
+  return data;
+}
+
+function mapServerDataToResponse(
+  data: ServerScanApiResponse,
+  fixedSlots: ParkingSlot[],
+  startedAt: number
+): VisionScanResponse {
   const rawSlots = Array.isArray(data.slots) ? data.slots : [];
 
   const daftar_slot: AiScanResultItem[] = rawSlots.map((item, idx) => {
@@ -152,7 +361,7 @@ export async function detectParkingWithGemini(params: {
       typeof item.slot_number === "number" && item.slot_number > 0
         ? Math.round(item.slot_number)
         : idx + 1;
-    const mappedSheetSlot = params.fixedSlots[idx];
+    const mappedSheetSlot = fixedSlots[idx];
     const mappedCode = mappedSheetSlot
       ? mappedSheetSlot.kode_slot
       : `S-${String(slotNumber).padStart(2, "0")}`;
@@ -193,13 +402,85 @@ export async function detectParkingWithGemini(params: {
     jumlah_kosong,
     jumlah_terisi,
     daftar_slot,
+    fromCache: false,
+    isFallbackCache: false,
   };
 }
 
 /**
+ * Mode "Upload Foto" & "Kamera Live":
+ * 1) Kompres agresif (maks 512x512px, JPEG 60%) lalu hitung hash gambar.
+ * 2) Cek cache: jika gambar sama pernah dipindai, langsung kembalikan hasil cache tanpa panggil API.
+ * 3) Jika 429/503: tunggu 60 detik otomatis lalu retry 1x. Jika masih gagal, kembalikan cache terakhir.
+ */
+export async function detectParkingWithGemini(params: {
+  mediaElement: HTMLImageElement | HTMLVideoElement;
+  fixedSlots: ParkingSlot[];
+  apiKey?: string;
+  signal?: AbortSignal;
+  onWaiting429Start?: (waitSeconds: number) => void;
+  onWaiting429Tick?: (remainingSeconds: number) => void;
+}): Promise<VisionScanResponse> {
+  const startedAt = performance.now();
+  const { base64, mimeType } = captureMediaToJpegBase64(params.mediaElement);
+  const imageHash = await computeImageHash(base64);
+
+  // 1. Cek cache hash gambar terlebih dahulu
+  const cachedExact = getCachedScanByHash(imageHash, params.fixedSlots);
+  if (cachedExact) {
+    return cachedExact;
+  }
+
+  const effectiveCustomKey = (params.apiKey ?? getSavedGeminiApiKey()).trim();
+
+  let data: ServerScanApiResponse | null = null;
+  try {
+    data = await callScanParkingOnce({
+      base64,
+      mimeType,
+      apiKey: effectiveCustomKey || undefined,
+      signal: params.signal,
+    });
+  } catch (firstErr: unknown) {
+    if (firstErr instanceof RetryableVisionError) {
+      // 4. Jika 429: jangan tampilkan error, tunggu 60s lalu retry sekali
+      params.onWaiting429Start?.(WAIT_429_RETRY_SECONDS);
+      await waitWithCountdown(
+        WAIT_429_RETRY_SECONDS,
+        params.onWaiting429Tick,
+        params.signal
+      );
+
+      try {
+        data = await callScanParkingOnce({
+          base64,
+          mimeType,
+          apiKey: effectiveCustomKey || undefined,
+          signal: params.signal,
+        });
+      } catch (retryErr: unknown) {
+        if (retryErr instanceof RetryableVisionError) {
+          const fallbackCache = getLastCachedScan(params.fixedSlots);
+          if (fallbackCache) {
+            return fallbackCache;
+          }
+          throw new GeminiBusyNoCacheError();
+        }
+        throw retryErr;
+      }
+    } else {
+      throw firstErr;
+    }
+  }
+
+  const result = mapServerDataToResponse(data, params.fixedSlots, startedAt);
+  saveScanToCache(imageHash, result);
+  return result;
+}
+
+/**
  * Mode "Simulasi":
- * Deteksi warna langsung pada setiap petak slot di <canvas> simulasi (tanpa COCO-SSD).
- * Slot dengan warna mobil solid (saturasi RGB tinggi) = TERISI; hanya aspal/garis = KOSONG.
+ * Deteksi warna langsung pada setiap petak slot di <canvas> simulasi.
  */
 export function detectSimulationCanvasByColor(params: {
   canvas: HTMLCanvasElement;
@@ -282,5 +563,7 @@ export function detectSimulationCanvasByColor(params: {
     jumlah_kosong,
     jumlah_terisi,
     daftar_slot,
+    fromCache: false,
+    isFallbackCache: false,
   };
 }
